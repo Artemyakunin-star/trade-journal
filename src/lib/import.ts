@@ -12,7 +12,7 @@
 // Converted to UTC on import; displayed in the Chart timezone.
 import { db } from "@/db";
 import { bars, executions, imports, instruments, trades, userCommissions } from "@/db/schema";
-import { and, eq, gte, inArray, lte } from "drizzle-orm";
+import { and, eq, gte, inArray, isNotNull, isNull, lte } from "drizzle-orm";
 import { parseInTimeZone } from "@/lib/format";
 import { getSettings } from "@/lib/settings";
 import { siblingOf } from "@/lib/micro";
@@ -437,7 +437,7 @@ async function importTvBars(userId: string, filename: string, text: string): Pro
     inserted += res.length;
   }
 
-  const maeMfeComputed = await computeMaeMfeFor(null, [symbol]);
+  const maeMfeComputed = await computeMaeMfeFor(userId, null, [symbol]);
   return { filename, kind: "BARS", inserted, skipped: rows.length - inserted, maeMfeComputed };
 }
 
@@ -613,6 +613,7 @@ async function importTradeList(userId: string, filename: string, text: string, t
   );
 
   let inserted = 0;
+  const toInsert: (typeof trades.$inferInsert)[] = [];
   for (const t of mergedParsed) {
     const key = keyOf(t.account, t.symbol, t.entryTime, t.quantity, t.entry, t.exitTime, t.exit);
     if (seen.has(key)) continue;
@@ -629,7 +630,7 @@ async function importTradeList(userId: string, filename: string, text: string, t
     const gross = t.pnl !== null
       ? t.pnl + fileComm // the file's PnL is net of what IT deducted
       : (t.exit - t.entry) * dir * t.quantity * sp.pv;
-    await db.insert(trades).values({
+    toInsert.push({
       userId,
       account: t.account,
       instrument: t.symbol,
@@ -644,9 +645,14 @@ async function importTradeList(userId: string, filename: string, text: string, t
     });
     inserted++;
   }
+  // One round-trip per 50 trades instead of one per trade — on a remote DB
+  // row-by-row inserts alone were a noticeable slice of the time limit.
+  for (let i = 0; i < toInsert.length; i += 50) {
+    await db.insert(trades).values(toInsert.slice(i, i + 50));
+  }
 
   await db.insert(imports).values({ userId, kind: "TRADES", filename, instrument: symbols.join(","), tradingDay: null, rowCount: parsed.length });
-  const maeMfeComputed = await computeMaeMfeFor(null, symbols);
+  const maeMfeComputed = await computeMaeMfeFor(userId, null, symbols, { from, to });
 
   return {
     filename,
@@ -732,7 +738,7 @@ async function importExecutions(userId: string, filename: string, text: string, 
   // (idempotent: previously built trades for these executions are replaced,
   // but idea links survive via execution-set matching).
   const built = await rebuildTradesFor(userId, account, symbols);
-  const maeMfeComputed = await computeMaeMfeFor(account, symbols);
+  const maeMfeComputed = await computeMaeMfeFor(userId, account, symbols);
 
   return {
     filename, kind: "EXECUTIONS",
@@ -784,7 +790,7 @@ async function importBars(userId: string, filename: string, text: string, tz: st
   }
 
   // Newly available bars may cover existing trades without MAE/MFE.
-  const maeMfeComputed = await computeMaeMfeFor(null, [symbol]);
+  const maeMfeComputed = await computeMaeMfeFor(userId, null, [symbol]);
 
   return { filename, kind: "BARS", inserted, skipped: rows.length - inserted, maeMfeComputed };
 }
@@ -895,7 +901,7 @@ export async function rebuildSymbol(userId: string, symbol: string): Promise<num
   let total = 0;
   for (const a of accounts) {
     total += await rebuildTradesFor(userId, a.account, [symbol]);
-    await computeMaeMfeFor(a.account, [symbol]); // rebuild resets MAE/MFE
+    await computeMaeMfeFor(userId, a.account, [symbol]); // rebuild resets MAE/MFE
   }
   return total;
 }
@@ -914,13 +920,18 @@ export async function rebuildAll(userId: string): Promise<number> {
   let total = 0;
   for (const [account, symbols] of byAccount) {
     total += await rebuildTradesFor(userId, account, symbols);
-    await computeMaeMfeFor(account, symbols);
+    await computeMaeMfeFor(userId, account, symbols);
   }
   return total;
 }
 
 /** Compute MAE/MFE for closed trades that don't have it yet (bars permitting). */
-export async function computeMaeMfeFor(account: string | null, symbols: string[]): Promise<number> {
+export async function computeMaeMfeFor(
+  userId: string,
+  account: string | null,
+  symbols: string[],
+  opts?: { from?: Date; to?: Date; budgetMs?: number },
+): Promise<number> {
   // Micro and mini contracts share prices, so imported NQ bars can also fill
   // MAE/MFE for MNQ trades (and vice versa) — widen the candidate set.
   const familySymbols = [...new Set(symbols.flatMap((s) => [s, siblingOf(s)]).filter((s): s is string => !!s))];
@@ -928,17 +939,27 @@ export async function computeMaeMfeFor(account: string | null, symbols: string[]
   const tickSizes: Record<string, number> = {};
   for (const i of instRows) tickSizes[i.symbol] = Number(i.tickSize);
 
-  const candidates = await db
-    .select()
-    .from(trades)
-    .where(
-      account
-        ? and(eq(trades.account, account), inArray(trades.instrument, familySymbols))
-        : inArray(trades.instrument, familySymbols),
-    );
+  // ONLY this user's closed trades still missing MAE — filtered in SQL, and
+  // optionally only inside the just-imported time window. Unbounded scans
+  // here used to look at every user's whole history and blew through the
+  // serverless time limit once the beta grew.
+  const conds = [
+    eq(trades.userId, userId),
+    inArray(trades.instrument, familySymbols),
+    isNull(trades.maeTicks),
+    isNotNull(trades.exitTime),
+  ];
+  if (account) conds.push(eq(trades.account, account));
+  if (opts?.from) conds.push(gte(trades.entryTime, opts.from));
+  if (opts?.to) conds.push(lte(trades.entryTime, opts.to));
+  const candidates = await db.select().from(trades).where(and(...conds));
 
+  // Stay well under the serverless time limit: whatever doesn't fit is picked
+  // up by the next import (every import path calls this).
+  const deadline = Date.now() + (opts?.budgetMs ?? 25_000);
   let computed = 0;
   for (const t of candidates) {
+    if (Date.now() > deadline) break;
     if (t.maeTicks !== null || !t.exitTime) continue;
     const barSources = [t.instrument, siblingOf(t.instrument)].filter((s): s is string => !!s);
     let tradeBars: { high: string; low: string }[] = [];

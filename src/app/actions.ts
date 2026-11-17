@@ -410,7 +410,7 @@ export async function createManualTrade(fd: FormData) {
   }
 
   // MAE/MFE from bars, if that day's bars are already imported.
-  await computeMaeMfeFor(account, [instrument]);
+  await computeMaeMfeFor(uid, account, [instrument]);
 
   revalidatePath("/", "layout");
   redirect(`/trades/${ins.id}`);
@@ -482,7 +482,7 @@ export async function mergeTrades(fd: FormData) {
     })
     .where(eq(trades.id, keep.id));
   await db.delete(trades).where(inArray(trades.id, rows.slice(1).map((r) => r.id)));
-  await computeMaeMfeFor(null, [keep.instrument]);
+  await computeMaeMfeFor(uid, null, [keep.instrument]);
 
   revalidatePath("/", "layout");
   redirect(returnTo);
