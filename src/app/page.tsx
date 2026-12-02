@@ -40,12 +40,17 @@ const RANGES: { key: RangeKey; label: string }[] = [
 export default async function Dashboard({
   searchParams,
 }: {
-  searchParams: Promise<{ range?: string; mode?: string }>;
+  searchParams: Promise<{ range?: string; mode?: string; from?: string; to?: string }>;
 }) {
   const uid = await requireUserId();
   const sp = await searchParams;
   const range = (RANGES.find((r) => r.key === sp.range)?.key ?? "30d") as RangeKey;
   const mode = sp.mode === "ideas" ? "ideas" : "trades";
+  // Any custom period: ?from=…&to=… (either side may be open) overrides the presets.
+  const isDate = (s?: string) => !!s && /^\d{4}-\d{2}-\d{2}$/.test(s);
+  const customFrom = isDate(sp.from) ? sp.from! : null;
+  const customTo = isDate(sp.to) ? sp.to! : null;
+  const custom = customFrom !== null || customTo !== null;
 
   const [rawTrades, rawIdeas, selectedAccounts, prefs, instrumentRows] = await Promise.all([
     getAllTrades(uid),
@@ -61,7 +66,12 @@ export default async function Dashboard({
   const allTrades = filterByAccounts(rawTrades, selectedAccounts);
   const allIdeas = filterIdeasByAccounts(rawIdeas, selectedAccounts);
   const todayKyiv = kyivDateOf(new Date(), tz);
-  const trades = filterTradesByRange(allTrades, range, todayKyiv, tz);
+  const trades = custom
+    ? allTrades.filter((t) => {
+        const d = kyivDateOf(t.entryTime, tz);
+        return (!customFrom || d >= customFrom) && (!customTo || d <= customTo);
+      })
+    : filterTradesByRange(allTrades, range, todayKyiv, tz);
   const tradeIds = new Set(trades.map((t) => t.id));
   const ideas = allIdeas.filter((i) => i.trades.some((t) => tradeIds.has(t.id)));
 
@@ -72,7 +82,9 @@ export default async function Dashboard({
     return { d: d.date, label: fmtDateShort(d.date, prefs.dateFormat), day: Math.round(d.pnl), cum: Math.round(cum) };
   });
 
-  const rangeLabel = RANGES.find((r) => r.key === range)!.label.toLowerCase();
+  const rangeLabel = custom
+    ? `${customFrom ? fmtDateShort(customFrom, prefs.dateFormat) : "…"} → ${customTo ? fmtDateShort(customTo, prefs.dateFormat) : "…"}`
+    : RANGES.find((r) => r.key === range)!.label.toLowerCase();
   const tiles = mode === "trades" ? tradeModeTiles(trades, rangeLabel, tz) : ideaModeTiles(ideas, trades, rangeLabel, tz);
 
   const lastDay = days.length ? days[days.length - 1].date : null;
@@ -81,7 +93,9 @@ export default async function Dashboard({
   const recentIdeas = allIdeas.filter((i) => recentIdeaIds.has(i.id));
 
   const qs = (patch: Record<string, string>) => {
-    const p = new URLSearchParams({ range, mode, ...patch });
+    const cur: Record<string, string> = { range, mode, ...(customFrom ? { from: customFrom } : {}), ...(customTo ? { to: customTo } : {}), ...patch };
+    const p = new URLSearchParams();
+    for (const [k, v] of Object.entries(cur)) if (v) p.set(k, v);
     return "/?" + p.toString();
   };
 
@@ -92,11 +106,20 @@ export default async function Dashboard({
         <AccountFilter accounts={distinctAccounts(rawTrades)} selected={selectedAccounts} />
         <div className="range">
           {RANGES.map((r) => (
-            <Link key={r.key} href={qs({ range: r.key })} className={range === r.key ? "on" : ""}>
+            <Link key={r.key} href={qs({ range: r.key, from: "", to: "" })} className={!custom && range === r.key ? "on" : ""}>
               {r.label}
             </Link>
           ))}
         </div>
+        {/* any period: both dates, or just one side open-ended */}
+        <form method="get" action="/" style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 12.5, color: "var(--ink-2)" }}>
+          <input type="hidden" name="mode" value={mode} />
+          From
+          <input className="tj-input" type="date" name="from" defaultValue={customFrom ?? ""} style={{ fontSize: 12.5, padding: "4px 8px" }} />
+          to
+          <input className="tj-input" type="date" name="to" defaultValue={customTo ?? ""} style={{ fontSize: 12.5, padding: "4px 8px" }} />
+          <button className={"btn btn-sm" + (custom ? "" : " ghost")} type="submit">Apply</button>
+        </form>
       </div>
 
       {/* First-run checklist: a fresh journal gets a map instead of empty tiles. */}
