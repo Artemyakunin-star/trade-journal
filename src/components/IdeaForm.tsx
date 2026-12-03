@@ -145,6 +145,8 @@ export default function IdeaForm({
               <option value="ACTIVE">active</option>
               <option value="PLAYED_OUT">played out</option>
               <option value="PARTIAL">partially played out</option>
+              <option value="STOPPED_THEN_TARGET">stopped out, then went to target</option>
+              <option value="BE_THEN_TARGET">break-even out, then went to target</option>
               <option value="INVALIDATED">invalidated</option>
             </select>
           </div>

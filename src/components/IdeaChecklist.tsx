@@ -150,9 +150,9 @@ export default function IdeaChecklist({
       reasons.push(`${redFlags.length} red flag${redFlags.length === 1 ? "" : "s"} −1`);
     }
     let key = ladder[i];
-    if (key === "A" && ideaStatus === "PLAYED_OUT") {
+    if (key === "A" && ["PLAYED_OUT", "STOPPED_THEN_TARGET", "BE_THEN_TARGET"].includes(ideaStatus)) {
       key = "A_PLUS";
-      reasons.push("clean context, played out");
+      reasons.push("clean context, the idea was right");
     }
     if (reasons.length === 0) reasons.push("all checks ✓");
     return { key, reasons };

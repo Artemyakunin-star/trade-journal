@@ -28,6 +28,8 @@ export const ideaStatusEnum = pgEnum("idea_status", [
   "ACTIVE", // idea is still valid, may add entries
   "PLAYED_OUT", // idea worked
   "PARTIAL", // worked partially (e.g. first target only, then faded)
+  "STOPPED_THEN_TARGET", // the stop took you out, then price went to the target — idea right, exit shaken out
+  "BE_THEN_TARGET", // break-even took you out, then price went to the target
   "INVALIDATED", // invalidation condition hit — idea is dead
 ]);
 

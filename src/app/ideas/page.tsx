@@ -131,6 +131,8 @@ export default async function IdeasPage({
           <option value="">All statuses</option>
           <option value="PLAYED_OUT">Played out</option>
           <option value="PARTIAL">Partial</option>
+          <option value="STOPPED_THEN_TARGET">Stop → target</option>
+          <option value="BE_THEN_TARGET">BE → target</option>
           <option value="INVALIDATED">Invalidated</option>
           <option value="ACTIVE">Active</option>
         </select>
