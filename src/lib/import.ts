@@ -489,6 +489,38 @@ function normalizeDateTime(raw: string): string | null {
 }
 
 /**
+ * DeepCharts exports have used the Quantity sign both for the position side
+ * and (newer versions) for the closing order's side, which is the opposite.
+ * The rows whose P&L reveals their direction show which convention this file
+ * uses; the sign then settles the rows P&L can't: break-evens, and tiny
+ * winners that commission turned negative. Mutates `rows`.
+ */
+export function resolveDirectionsFromQuantitySign(
+  rows: { direction: "LONG" | "SHORT"; signedQty: number; hasSide: boolean; directionKnown: boolean; entry: number; exit: number; pnl: number | null }[],
+) {
+  const noSide = rows.filter((r) => !r.hasSide);
+  const informative = (r: (typeof rows)[number]) => r.pnl !== null && r.pnl !== 0 && r.exit !== r.entry;
+  let position = 0, closing = 0; // weighted by |P&L| so commission noise can't outvote real moves
+  for (const r of noSide) {
+    if (!informative(r)) continue;
+    if (r.signedQty < 0 === (r.direction === "SHORT")) position += Math.abs(r.pnl!);
+    else closing += Math.abs(r.pnl!);
+  }
+  const total = position + closing;
+  const clear = total > 0 && Math.max(position, closing) >= total * 0.9;
+  // All-positive quantities may simply be unsigned — then P&L stays in charge.
+  const signed = noSide.some((r) => r.signedQty < 0);
+  for (const r of noSide) {
+    if (informative(r) && !(clear && signed)) continue;
+    if (!clear) {
+      r.directionKnown = false; // a guess: fine for a new row, not for correcting a saved one
+      continue;
+    }
+    r.direction = r.signedQty < 0 === position > closing ? "SHORT" : "LONG";
+  }
+}
+
+/**
  * DeepCharts (Volumetrica) "Strategy Report → Trade List" CSV: one row per
  * ROUND-TRIP trade, semicolon-delimited (sometimes comma), headers vary a bit
  * between versions, so columns are located by name and numbers/dates parsed
@@ -526,7 +558,7 @@ async function importTradeList(userId: string, filename: string, text: string, t
     return { filename, kind: "TRADES", inserted: 0, skipped: 0, error: "Couldn't find the Symbol / Quantity / Entry / Exit / time columns in this trade list" };
   }
 
-  type T = { account: string; symbol: string; direction: "LONG" | "SHORT"; quantity: number; entryTime: Date; exitTime: Date; entry: number; exit: number; pnl: number | null; fileComm: number | null };
+  type T = { account: string; symbol: string; direction: "LONG" | "SHORT"; quantity: number; entryTime: Date; exitTime: Date; entry: number; exit: number; pnl: number | null; fileComm: number | null; signedQty: number; hasSide: boolean; directionKnown: boolean };
   const parsed: T[] = [];
   const problems: string[] = [];
   for (const line of lines.slice(1)) {
@@ -548,10 +580,8 @@ async function importTradeList(userId: string, filename: string, text: string, t
     let direction: "LONG" | "SHORT";
     if (/long|buy|^b$/.test(sideRaw)) direction = "LONG";
     else if (/short|sell|^s$/.test(sideRaw)) direction = "SHORT";
-    // No side column: the P&L sign against the price move decides — it is
-    // unambiguous, while the Quantity sign is not (DeepCharts exports have
-    // used it both for the position side AND for the closing order's side,
-    // which is the opposite). Sign is only the fallback for break-evens.
+    // No side column: the P&L sign against the price move decides. Rows it
+    // can't settle (break-evens) are resolved below, from the whole file.
     else if (!Number.isNaN(pnl) && pnl !== 0 && exit !== entry) direction = (exit - entry > 0) === pnl > 0 ? "LONG" : "SHORT";
     else if (qtyRaw < 0) direction = "SHORT";
     else direction = "LONG";
@@ -566,8 +596,12 @@ async function importTradeList(userId: string, filename: string, text: string, t
       exit,
       pnl: Number.isNaN(pnl) ? null : pnl,
       fileComm: Number.isNaN(fileCommRaw) ? null : Math.abs(fileCommRaw),
+      signedQty: qtyRaw,
+      hasSide: /long|buy|^b$|short|sell|^s$/.test(sideRaw),
+      directionKnown: true,
     });
   }
+  resolveDirectionsFromQuantitySign(parsed);
   if (!parsed.length) {
     return { filename, kind: "TRADES", inserted: 0, skipped: 0, error: "No rows could be parsed" + (problems.length ? ` (first problem row: "${problems[0]}…")` : "") };
   }
@@ -591,7 +625,7 @@ async function importTradeList(userId: string, filename: string, text: string, t
     const pnl = g.every((x) => x.pnl !== null) ? g.reduce((a, x) => a + (x.pnl ?? 0), 0) : null;
     const fileComm = g.every((x) => x.fileComm !== null) ? g.reduce((a, x) => a + (x.fileComm ?? 0), 0) : null;
     const exitTime = new Date(Math.max(...g.map((x) => x.exitTime.getTime())));
-    return { ...g[0], quantity: qty, exit, exitTime, pnl, fileComm, parts: g };
+    return { ...g[0], quantity: qty, exit, exitTime, pnl, fileComm, directionKnown: g.some((x) => x.directionKnown), parts: g };
   });
 
   const symbols = [...new Set(parsed.map((t) => t.symbol))];
@@ -604,7 +638,7 @@ async function importTradeList(userId: string, filename: string, text: string, t
   const from = new Date(Math.min(...parsed.map((t) => t.entryTime.getTime())) - 60_000);
   const to = new Date(Math.max(...parsed.map((t) => t.entryTime.getTime())) + 60_000);
   const existing = await db
-    .select({ id: trades.id, direction: trades.direction, account: trades.account, instrument: trades.instrument, entryTime: trades.entryTime, quantity: trades.quantity, avgEntryPrice: trades.avgEntryPrice, exitTime: trades.exitTime, avgExitPrice: trades.avgExitPrice })
+    .select({ id: trades.id, direction: trades.direction, maeTicks: trades.maeTicks, mfeTicks: trades.mfeTicks, maePrice: trades.maePrice, mfePrice: trades.mfePrice, account: trades.account, instrument: trades.instrument, entryTime: trades.entryTime, quantity: trades.quantity, avgEntryPrice: trades.avgEntryPrice, exitTime: trades.exitTime, avgExitPrice: trades.avgExitPrice })
     .from(trades)
     .where(and(eq(trades.userId, userId), gte(trades.entryTime, from), lte(trades.entryTime, to)));
   // Exit time+price are part of the key so partial exits (same entry, different exits,
@@ -623,20 +657,30 @@ async function importTradeList(userId: string, filename: string, text: string, t
   let inserted = 0;
   const toInsert: (typeof trades.$inferInsert)[] = [];
   let fixed = 0;
+  // Same trade already in the journal — but if an earlier import got the
+  // DIRECTION wrong (the Quantity-sign ambiguity), repair it in place. The
+  // adverse and favorable excursions swap along with the direction.
+  const repairDirection = async (key: string, t: T) => {
+    const ex = existingByKey.get(key);
+    if (!ex || !t.directionKnown || ex.direction === t.direction) return;
+    await db
+      .update(trades)
+      .set({ direction: t.direction, maeTicks: ex.mfeTicks, mfeTicks: ex.maeTicks, maePrice: ex.mfePrice, mfePrice: ex.maePrice, updatedAt: new Date() })
+      .where(and(eq(trades.id, ex.id), eq(trades.userId, userId)));
+    fixed++;
+  };
   for (const t of mergedParsed) {
     const key = keyOf(t.account, t.symbol, t.entryTime, t.quantity, t.entry, t.exitTime, t.exit);
     if (seen.has(key)) {
-      // Same trade already in the journal — but if an earlier import got the
-      // DIRECTION wrong (the Quantity-sign ambiguity), repair it in place.
-      const ex = existingByKey.get(key);
-      if (ex && ex.direction !== t.direction) {
-        await db.update(trades).set({ direction: t.direction, updatedAt: new Date() }).where(and(eq(trades.id, ex.id), eq(trades.userId, userId)));
-        fixed++;
-      }
+      await repairDirection(key, t);
       continue;
     }
     // Already imported earlier as separate unmerged parts? Skip too.
-    if (t.parts.length > 1 && t.parts.every((p) => seen.has(keyOf(p.account, p.symbol, p.entryTime, p.quantity, p.entry, p.exitTime, p.exit)))) continue;
+    const partKeys = t.parts.map((p) => keyOf(p.account, p.symbol, p.entryTime, p.quantity, p.entry, p.exitTime, p.exit));
+    if (t.parts.length > 1 && partKeys.every((k) => seen.has(k))) {
+      for (const [i, p] of t.parts.entries()) await repairDirection(partKeys[i], p);
+      continue;
+    }
     seen.add(key);
     const sp = spec[t.symbol] ?? { pv: 20, rt: 0 };
     const dir = t.direction === "LONG" ? 1 : -1;
