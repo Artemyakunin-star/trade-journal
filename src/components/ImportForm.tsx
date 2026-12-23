@@ -73,6 +73,7 @@ export default function ImportForm({ knownAccounts = [] }: { knownAccounts?: str
               ) : r.progress ? null : (
                 <div className="import-ok">
                   ✓ {r.inserted} rows imported{r.skipped ? `, ${r.skipped} duplicates skipped` : ""}
+                  {r.updated ? ` · ${r.updated} existing trades corrected (direction)` : ""}
                   {r.tradesBuilt !== undefined ? ` · ${r.tradesBuilt} round-trip trades built` : ""}
                   {r.maeMfeComputed ? ` · MAE/MFE computed for ${r.maeMfeComputed} trades` : ""}
                   {r.accounts?.length ? ` · account: ${r.accounts.join(", ")}` : ""}

@@ -77,6 +77,7 @@ export const importStore = {
           if (r.tradesBuilt !== undefined) row.tradesBuilt = r.tradesBuilt;
           if (r.accounts?.length) row.accounts = r.accounts;
           if (r.maeMfeComputed) row.maeMfeComputed = (row.maeMfeComputed ?? 0) + r.maeMfeComputed;
+          if (r.updated) row.updated = (row.updated ?? 0) + r.updated;
           if (r.error) {
             row.error = r.error;
             break;

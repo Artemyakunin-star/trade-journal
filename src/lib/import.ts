@@ -308,6 +308,8 @@ export type ImportResult = {
   inserted: number;
   skipped: number;
   tradesBuilt?: number;
+  /** Existing trades corrected in place (e.g. direction fixed on re-import). */
+  updated?: number;
   maeMfeComputed?: number;
   /** Accounts the trades landed in (trade-list imports) — used to auto-extend the account filter. */
   accounts?: string[];
@@ -546,8 +548,12 @@ async function importTradeList(userId: string, filename: string, text: string, t
     let direction: "LONG" | "SHORT";
     if (/long|buy|^b$/.test(sideRaw)) direction = "LONG";
     else if (/short|sell|^s$/.test(sideRaw)) direction = "SHORT";
+    // No side column: the P&L sign against the price move decides — it is
+    // unambiguous, while the Quantity sign is not (DeepCharts exports have
+    // used it both for the position side AND for the closing order's side,
+    // which is the opposite). Sign is only the fallback for break-evens.
+    else if (!Number.isNaN(pnl) && pnl !== 0 && exit !== entry) direction = (exit - entry > 0) === pnl > 0 ? "LONG" : "SHORT";
     else if (qtyRaw < 0) direction = "SHORT";
-    else if (!Number.isNaN(pnl) && pnl !== 0) direction = (exit - entry > 0) === pnl > 0 ? "LONG" : "SHORT";
     else direction = "LONG";
     parsed.push({
       account: cAcc === -1 ? fallbackAccount : (f[cAcc] ?? "").trim() || fallbackAccount,
@@ -598,7 +604,7 @@ async function importTradeList(userId: string, filename: string, text: string, t
   const from = new Date(Math.min(...parsed.map((t) => t.entryTime.getTime())) - 60_000);
   const to = new Date(Math.max(...parsed.map((t) => t.entryTime.getTime())) + 60_000);
   const existing = await db
-    .select({ account: trades.account, instrument: trades.instrument, entryTime: trades.entryTime, quantity: trades.quantity, avgEntryPrice: trades.avgEntryPrice, exitTime: trades.exitTime, avgExitPrice: trades.avgExitPrice })
+    .select({ id: trades.id, direction: trades.direction, account: trades.account, instrument: trades.instrument, entryTime: trades.entryTime, quantity: trades.quantity, avgEntryPrice: trades.avgEntryPrice, exitTime: trades.exitTime, avgExitPrice: trades.avgExitPrice })
     .from(trades)
     .where(and(eq(trades.userId, userId), gte(trades.entryTime, from), lte(trades.entryTime, to)));
   // Exit time+price are part of the key so partial exits (same entry, different exits,
@@ -606,17 +612,29 @@ async function importTradeList(userId: string, filename: string, text: string, t
   // instead of being collapsed as duplicates.
   const keyOf = (a: string, s: string, t: Date, q: number, p: number, xt: Date | null, xp: number | null) =>
     `${a}|${s}|${Math.floor(t.getTime() / 1000)}|${q}|${p.toFixed(4)}|${xt ? Math.floor(xt.getTime() / 1000) : ""}|${xp === null ? "" : xp.toFixed(4)}`;
-  const seen = new Set(
-    existing.map((e) =>
-      keyOf(e.account, e.instrument, e.entryTime, e.quantity, Number(e.avgEntryPrice), e.exitTime, e.avgExitPrice === null ? null : Number(e.avgExitPrice))
-    )
+  const existingByKey = new Map(
+    existing.map((e) => [
+      keyOf(e.account, e.instrument, e.entryTime, e.quantity, Number(e.avgEntryPrice), e.exitTime, e.avgExitPrice === null ? null : Number(e.avgExitPrice)),
+      e,
+    ]),
   );
+  const seen = new Set(existingByKey.keys());
 
   let inserted = 0;
   const toInsert: (typeof trades.$inferInsert)[] = [];
+  let fixed = 0;
   for (const t of mergedParsed) {
     const key = keyOf(t.account, t.symbol, t.entryTime, t.quantity, t.entry, t.exitTime, t.exit);
-    if (seen.has(key)) continue;
+    if (seen.has(key)) {
+      // Same trade already in the journal — but if an earlier import got the
+      // DIRECTION wrong (the Quantity-sign ambiguity), repair it in place.
+      const ex = existingByKey.get(key);
+      if (ex && ex.direction !== t.direction) {
+        await db.update(trades).set({ direction: t.direction, updatedAt: new Date() }).where(and(eq(trades.id, ex.id), eq(trades.userId, userId)));
+        fixed++;
+      }
+      continue;
+    }
     // Already imported earlier as separate unmerged parts? Skip too.
     if (t.parts.length > 1 && t.parts.every((p) => seen.has(keyOf(p.account, p.symbol, p.entryTime, p.quantity, p.entry, p.exitTime, p.exit)))) continue;
     seen.add(key);
@@ -659,6 +677,7 @@ async function importTradeList(userId: string, filename: string, text: string, t
     kind: "TRADES",
     inserted,
     skipped: mergedParsed.length - inserted,
+    updated: fixed || undefined,
     maeMfeComputed,
     accounts: [...new Set(parsed.map((t) => t.account))],
   };
